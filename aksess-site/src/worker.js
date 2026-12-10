@@ -1,6 +1,15 @@
-// Cloudflare Worker for getaksess.com. Static files come from ./public
-// (Workers static assets); every /api/* request lands here first
-// (see run_worker_first in wrangler.jsonc).
+// Cloudflare Worker for the old AKSESS waitlist site. Static files come from
+// ./public (Workers static assets); every request lands here first (see
+// run_worker_first in wrangler.jsonc).
+//
+// getaksess.com is now the main site, a different app, and this Worker runs on
+// waitlist.getaksess.com. On that host the waitlist is closed:
+//
+//   /api/unsubscribe, /email/*         work as before (emails already sent)
+//   /api/subscribe                     410 Gone
+//   everything else                    301 to https://getaksess.com, query kept
+//
+// On any other host (local dev, workers.dev) the routes behave as below.
 //
 //   POST /api/subscribe                adds a waitlist email to Resend Contacts,
 //                                      tagged with the AKSESS waitlist segment,
@@ -320,9 +329,19 @@ async function unsubscribe(request, env) {
 
 // ---------- router ----------
 
+const WAITLIST_HOST = 'waitlist.getaksess.com';
+const MAIN_SITE = 'https://getaksess.com/';
+
 export default {
   async fetch(request, env, ctx) {
-    const { pathname } = new URL(request.url);
+    const { hostname, pathname, search } = new URL(request.url);
+    const closed = hostname === WAITLIST_HOST;
+    if (closed && pathname === '/api/subscribe') {
+      return json(410, { error: 'The waitlist is closed. Visit https://getaksess.com' }, { 'Cache-Control': 'no-store' });
+    }
+    if (closed && pathname !== '/api/unsubscribe' && !pathname.startsWith('/email/')) {
+      return Response.redirect(MAIN_SITE + search, 301);
+    }
     try {
       if (pathname === '/api/subscribe') return await subscribe(request, env, ctx);
       if (pathname === '/api/unsubscribe') return await unsubscribe(request, env);
@@ -330,6 +349,10 @@ export default {
       // Vercel answered an uncaught error with a 500, so do the same.
       console.error('Unhandled error', err);
       return new Response('Internal Server Error', { status: 500 });
+    }
+    if (!pathname.startsWith('/api/')) {
+      const asset = await env.ASSETS.fetch(request);
+      if (asset.status !== 404) return asset;
     }
     // Any other /api/* path, or a path with no matching static file.
     return new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
