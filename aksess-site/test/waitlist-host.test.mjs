@@ -70,17 +70,21 @@ test('a missing /email/ file is a 404, not a redirect', async () => {
   assert.equal((await call('/email/nope.png')).status, 404);
 });
 
-test('/api/subscribe is 410 for every method and never reaches Resend', async () => {
+test('/api/subscribe is 410 on every host and method and never reaches Resend', async () => {
   const attempts = [
     { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"email":"new@example.com"}' },
     { method: 'GET' },
     { method: 'OPTIONS' },
   ];
-  for (const init of attempts) {
-    const r = await call('/api/subscribe', init);
-    assert.equal(r.status, 410, init.method);
-    assert.match((await r.json()).error, /waitlist is closed/);
-    assert.equal(resendCalls.length, 0);
+  const hosts = [HOST, 'https://aksess-coming-soon.example.workers.dev', 'https://getaksess.com', 'http://127.0.0.1:8787'];
+  for (const host of hosts) {
+    for (const init of attempts) {
+      resendCalls = [];
+      const r = await worker.fetch(new Request(`${host}/api/subscribe`, init), env, {});
+      assert.equal(r.status, 410, `${init.method} ${host}`);
+      assert.match((await r.json()).error, /waitlist is closed/);
+      assert.equal(resendCalls.length, 0);
+    }
   }
 });
 
