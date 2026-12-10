@@ -10,6 +10,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import { unsubscribeUrl } from '../src/unsubscribe-token.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const DEV_PORT = Number(process.env.E2E_PORT || 8799);
@@ -128,64 +129,17 @@ try {
     });
   }
 
-  await check('GET /api/subscribe is 405 with Allow: POST', async () => {
-    const r = await fetch(DEV + '/api/subscribe');
-    assert.equal(r.status, 405);
-    assert.equal(r.headers.get('allow'), 'POST');
-    assert.deepEqual(await r.json(), { error: 'Method not allowed' });
-  });
-
-  let link;
-  await check('signup happy path: contact created, welcome email sent', async () => {
-    const n = calls.length;
-    const r = await post('/api/subscribe', { email: '  New.Person@Example.com ', company: '' });
-    assert.equal(r.status, 200);
-    assert.deepEqual(await r.json(), { ok: true });
-    const c = since(n);
-    assert.deepEqual(c.map((x) => `${x.method} ${x.path}`), ['POST /contacts', 'POST /emails']);
-    assert.equal(c[0].auth, 'Bearer re_fake_key_for_e2e');
-    assert.deepEqual(c[0].body, { email: 'new.person@example.com', unsubscribed: false, segments: [{ id: 'seg_fake' }] });
-    const mail = c[1].body;
-    assert.equal(mail.from, 'AKSESS Test <test@example.com>');
-    assert.deepEqual(mail.to, ['new.person@example.com']);
-    assert.equal(mail.subject, "You're on the AKSESS list");
-    assert.equal(mail.reply_to, 'reply@example.com');
-    assert.equal(mail.headers['List-Unsubscribe-Post'], 'List-Unsubscribe=One-Click');
-    const m = /^<(.+)>$/.exec(mail.headers['List-Unsubscribe']);
-    assert.ok(m, 'List-Unsubscribe header shape');
-    link = m[1];
-    assert.ok(link.startsWith(`${DEV}/api/unsubscribe?e=`));
-    assert.ok(mail.html.includes(link.replace(/&/g, '&amp;')), 'html has unsubscribe link');
-    assert.ok(mail.text.includes(`Unsubscribe: ${link}`), 'text has unsubscribe link');
-  });
-
-  await check('honeypot: 200, nothing sent to Resend', async () => {
-    const n = calls.length;
-    const r = await post('/api/subscribe', { email: 'bot@example.com', company: 'Spam Inc' });
-    assert.equal(r.status, 200);
-    assert.deepEqual(await r.json(), { ok: true });
-    assert.equal(since(n).length, 0);
-  });
-
-  for (const [label, body] of [['bad email', { email: 'not-an-email' }], ['missing email', {}], ['over 254 chars', { email: `${'a'.repeat(250)}@x.co` }]]) {
-    await check(`${label}: 400 Invalid email, nothing sent`, async () => {
+  for (const method of ['GET', 'POST']) {
+    await check(`${method} /api/subscribe is 410, nothing sent to Resend`, async () => {
       const n = calls.length;
-      const r = await post('/api/subscribe', body);
-      assert.equal(r.status, 400);
-      assert.deepEqual(await r.json(), { error: 'Invalid email' });
+      const r = method === 'POST' ? await post('/api/subscribe', { email: 'new@example.com' }) : await fetch(DEV + '/api/subscribe');
+      assert.equal(r.status, 410);
+      assert.match((await r.json()).error, /waitlist is closed/);
       assert.equal(since(n).length, 0);
     });
   }
 
-  await check('existing contact (409): 200, resubscribed, no second welcome email', async () => {
-    const n = calls.length;
-    const r = await post('/api/subscribe', { email: 'existing@example.com' });
-    assert.equal(r.status, 200);
-    assert.deepEqual(await r.json(), { ok: true });
-    const c = since(n);
-    assert.deepEqual(c.map((x) => `${x.method} ${x.path}`), ['POST /contacts', 'PATCH /contacts/existing%40example.com']);
-    assert.deepEqual(c[1].body, { unsubscribed: false });
-  });
+  const link = await unsubscribeUrl('new.person@example.com', vars);
 
   const local = () => link.slice(DEV.length);
 
@@ -214,7 +168,7 @@ try {
   });
 
   await check('unsubscribe POST RFC 8058 one-click (form body): 200', async () => {
-    const r = await fetch(link.replace(DEV, DEV), {
+    const r = await fetch(link, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: 'List-Unsubscribe=One-Click',

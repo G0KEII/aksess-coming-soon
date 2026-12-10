@@ -5,7 +5,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import oldSubscribe from '../legacy-vercel/api/subscribe.js';
 import oldUnsubscribe from '../legacy-vercel/api/unsubscribe.js';
 import { unsubscribeUrl as oldUnsubscribeUrl } from '../legacy-vercel/api/_unsubscribe-token.js';
 import worker from '../src/worker.js';
@@ -76,37 +75,6 @@ async function same(name, request, env, replyFn) {
   assert.deepEqual(b.calls, a.calls, `${name}: Resend calls`);
   return b;
 }
-
-const sub = (body, method = 'POST') => ({ handler: oldSubscribe, method, url: '/api/subscribe', body });
-
-test('subscribe: same responses and Resend calls', async () => {
-  await same('GET is 405', sub(undefined, 'GET'), BASE_ENV);
-  await same('honeypot', sub({ email: 'bot@example.com', company: 'Acme' }), BASE_ENV);
-  await same('bad email', sub({ email: 'not-an-email' }), BASE_ENV);
-  await same('missing email', sub({}), BASE_ENV);
-  await same('too long', sub({ email: `${'a'.repeat(250)}@x.co` }), BASE_ENV);
-
-  const happy = await same('happy path', sub({ email: '  New@Example.com ' }), BASE_ENV, (url) =>
-    new Response('{"id":"x"}', { status: url.endsWith('/contacts') ? 201 : 200 }));
-  assert.equal(happy.calls.length, 2);
-  assert.equal(happy.calls[1].body.headers['List-Unsubscribe-Post'], 'List-Unsubscribe=One-Click');
-
-  await same('happy path, all options', sub({ email: 'new@example.com' }), {
-    ...BASE_ENV, RESEND_SEGMENT_ID: 'seg_fake', RESEND_FROM: 'Test <t@example.com>',
-    RESEND_REPLY_TO: 'reply@example.com', SITE_URL: 'http://localhost:8787/',
-  });
-
-  const existing = await same('409 existing contact', sub({ email: 'old@example.com' }), BASE_ENV, (url, init) =>
-    new Response('{}', { status: init.method === 'POST' ? 409 : 200 }));
-  assert.deepEqual(existing.calls.map((c) => c.method), ['POST', 'PATCH']);
-
-  await same('409, resubscribe fails', sub({ email: 'old@example.com' }), BASE_ENV, (url, init) =>
-    new Response('nope', { status: init.method === 'POST' ? 409 : 500 }));
-  await same('Resend down is 502', sub({ email: 'new@example.com' }), BASE_ENV, () => new Response('down', { status: 500 }));
-  await same('no UNSUBSCRIBE_SECRET: saved, no email', sub({ email: 'new@example.com' }), { RESEND_API_KEY: 'k' });
-  await same('welcome email fails: still ok', sub({ email: 'new@example.com' }), BASE_ENV, (url) =>
-    new Response('{}', { status: url.endsWith('/emails') ? 422 : 200 }));
-});
 
 test('unsubscribe: same responses and Resend calls', async () => {
   setEnv(BASE_ENV);

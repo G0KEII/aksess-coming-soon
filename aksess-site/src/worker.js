@@ -1,10 +1,13 @@
-// Cloudflare Worker for getaksess.com. Static files come from ./public
-// (Workers static assets); every /api/* request lands here first
-// (see run_worker_first in wrangler.jsonc).
+// Cloudflare Worker for the old AKSESS waitlist site. Static files come from
+// ./public (Workers static assets); every request lands here first (see
+// run_worker_first in wrangler.jsonc).
 //
-//   POST /api/subscribe                adds a waitlist email to Resend Contacts,
-//                                      tagged with the AKSESS waitlist segment,
-//                                      then sends a welcome email.
+// getaksess.com is now the main site, a different app, and this Worker runs on
+// waitlist.getaksess.com. The waitlist is closed: /api/subscribe is 410 Gone on
+// every host. On waitlist.getaksess.com, /api/unsubscribe and /email/* work (for
+// emails already sent) and everything else 301s to https://getaksess.com, query
+// kept. Other hosts (local dev, workers.dev) still serve the static files.
+//
 //   POST /api/unsubscribe?e=...&t=...  marks the Resend contact unsubscribed.
 //                                      This is what Gmail's and Yahoo's
 //                                      one-click button calls (RFC 8058).
@@ -12,25 +15,16 @@
 //                                      GET never unsubscribes, so link scanners
 //                                      can't unsubscribe people by accident.
 //
-// Port of legacy-vercel/api/subscribe.js and unsubscribe.js, same behavior.
+// Port of legacy-vercel/api/unsubscribe.js, same behavior.
 //
 // Worker env (secrets / variables, same names as on Vercel):
 //   RESEND_API_KEY     (required, Full access key)
-//   RESEND_SEGMENT_ID  (recommended, keeps AKSESS signups apart from other lists)
-//   RESEND_FROM        (optional, defaults to "AKSESS <hello@getaksess.com>";
-//                       must be on a domain verified in Resend)
-//   RESEND_REPLY_TO    (optional, inbox that receives replies to the welcome email)
-//   UNSUBSCRIBE_SECRET (required for the welcome email and for unsubscribing,
-//                       signs the unsubscribe link)
-//   SITE_URL           (optional, base of the unsubscribe link, defaults to
-//                       "https://getaksess.com")
+//   UNSUBSCRIBE_SECRET (required, checks the signature on unsubscribe links)
 //   RESEND_API_BASE_FOR_TESTS (local tests only: points Resend calls at a mock
 //                       server. Ignored unless it is a localhost URL.)
 
-import { subject, html, text } from './welcome-email.js';
-import { verify, unsubscribeUrl, unsubscribeHeaders } from './unsubscribe-token.js';
+import { verify } from './unsubscribe-token.js';
 
-const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const SUPPORT = 'support@getaksess.com';
 
 function resendBase(env) {
@@ -39,117 +33,11 @@ function resendBase(env) {
   return 'https://api.resend.com';
 }
 
-function resend(env, path, body, method = 'POST') {
-  return fetch(`${resendBase(env)}${path}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${env.RESEND_API_KEY}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
-  });
-}
-
 function json(status, data, headers = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers },
   });
-}
-
-// Matches what Vercel put in req.body: parsed JSON, parsed form fields,
-// a plain string for text/plain, nothing for anything else.
-async function readBody(request) {
-  const type = (request.headers.get('content-type') || '').toLowerCase();
-  if (type.includes('application/json')) {
-    const raw = await request.text();
-    if (!raw) return undefined;
-    try {
-      return { value: JSON.parse(raw) };
-    } catch {
-      return { invalid: true };
-    }
-  }
-  if (type.includes('application/x-www-form-urlencoded')) {
-    return { value: Object.fromEntries(new URLSearchParams(await request.text())) };
-  }
-  if (type.includes('text/plain')) return { value: await request.text() };
-  return undefined;
-}
-
-// ---------- POST /api/subscribe ----------
-
-async function subscribe(request, env, ctx) {
-  if (request.method !== 'POST') {
-    return json(405, { error: 'Method not allowed' }, { Allow: 'POST' });
-  }
-
-  const parsed = await readBody(request);
-  if (parsed && parsed.invalid) {
-    return new Response('Invalid JSON', { status: 400, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
-  }
-  const body = parsed && parsed.value;
-
-  // Hidden "company" field: people never see it, bots fill it in.
-  if (body && body.company) {
-    return json(200, { ok: true });
-  }
-
-  const email = String((body && body.email) || '').trim().toLowerCase();
-  if (!EMAIL.test(email) || email.length > 254) {
-    return json(400, { error: 'Invalid email' });
-  }
-
-  const contact = { email, unsubscribed: false };
-  if (env.RESEND_SEGMENT_ID) {
-    contact.segments = [{ id: env.RESEND_SEGMENT_ID }];
-  }
-
-  const created = await resend(env, '/contacts', contact);
-
-  // 409: already on the list. Say yes, but don't send the welcome email again.
-  // If they unsubscribed earlier, signing up again puts them back on.
-  if (created.status === 409) {
-    const resubscribed = await resend(
-      env,
-      `/contacts/${encodeURIComponent(email)}`,
-      { unsubscribed: false },
-      'PATCH',
-    );
-    if (!resubscribed.ok) {
-      console.error('Resend resubscribe error', resubscribed.status, await resubscribed.text());
-    }
-    return json(200, { ok: true });
-  }
-  if (!created.ok) {
-    console.error('Resend error', created.status, await created.text());
-    return json(502, { error: 'Could not save email' });
-  }
-
-  // The signup already succeeded, so a failed welcome email is only logged.
-  // Never send without a working unsubscribe link.
-  if (!env.UNSUBSCRIBE_SECRET) {
-    console.error('Welcome email error: UNSUBSCRIBE_SECRET is not set');
-    return json(200, { ok: true });
-  }
-
-  const unsubscribe = await unsubscribeUrl(email, env);
-  const welcome = {
-    from: env.RESEND_FROM || 'AKSESS <hello@getaksess.com>',
-    to: [email],
-    subject,
-    html: html({ unsubscribeUrl: unsubscribe }),
-    text: text({ unsubscribeUrl: unsubscribe }),
-    headers: await unsubscribeHeaders(email, env),
-  };
-  if (env.RESEND_REPLY_TO) welcome.reply_to = env.RESEND_REPLY_TO;
-
-  const sent = await resend(env, '/emails', welcome);
-  if (!sent.ok) {
-    console.error('Welcome email error', sent.status, await sent.text());
-  }
-
-  return json(200, { ok: true });
 }
 
 // ---------- /api/unsubscribe ----------
@@ -320,16 +208,29 @@ async function unsubscribe(request, env) {
 
 // ---------- router ----------
 
+const WAITLIST_HOST = 'waitlist.getaksess.com';
+const MAIN_SITE = 'https://getaksess.com/';
+
 export default {
   async fetch(request, env, ctx) {
-    const { pathname } = new URL(request.url);
+    const { hostname, pathname, search } = new URL(request.url);
+    const closed = hostname === WAITLIST_HOST;
+    if (pathname === '/api/subscribe') {
+      return json(410, { error: 'The waitlist is closed. Visit https://getaksess.com' }, { 'Cache-Control': 'no-store' });
+    }
+    if (closed && pathname !== '/api/unsubscribe' && !pathname.startsWith('/email/')) {
+      return Response.redirect(MAIN_SITE + search, 301);
+    }
     try {
-      if (pathname === '/api/subscribe') return await subscribe(request, env, ctx);
       if (pathname === '/api/unsubscribe') return await unsubscribe(request, env);
     } catch (err) {
       // Vercel answered an uncaught error with a 500, so do the same.
       console.error('Unhandled error', err);
       return new Response('Internal Server Error', { status: 500 });
+    }
+    if (!pathname.startsWith('/api/')) {
+      const asset = await env.ASSETS.fetch(request);
+      if (asset.status !== 404) return asset;
     }
     // Any other /api/* path, or a path with no matching static file.
     return new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
